@@ -1,68 +1,51 @@
-import os
 import json
+import os
 import random
 import threading
+
+if __package__:
+    from .runtime_config import batch_sizes, parse_options, preview, resolve_device
+    from .sample_loading import load_sample
+else:
+    from runtime_config import batch_sizes, parse_options, preview, resolve_device
+    from sample_loading import load_sample
+
+# Keep --help and --dry-run usable without a scientific Python installation.
+if __name__ == "__main__":
+    options = parse_options()
+    if options.dry_run:
+        print(json.dumps(preview(options), indent=2))
+        raise SystemExit(0)
+
 import numpy as np
-from tqdm import tqdm
-
-import traceback
-
+import optuna
 import torch
 import torch.nn as nn
 import torch.optim as optim
 import torch.utils.data as data
-import torchvision.models as models
 import torchaudio
-
-from transformers import BertModel, BertTokenizer
-from torch.utils.tensorboard import SummaryWriter
-import wandb
-import optuna
+import torchaudio.transforms as TAudio
+import torchvision.models as models
+import torchvision.transforms as T
+from PIL import Image
 from sklearn.model_selection import train_test_split
+from tqdm import tqdm
+from transformers import BertModel, BertTokenizer
 
 
-# ---------------------- Utilities ----------------------
 def set_seed(seed=42):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
 
-
-# ---------------------- Dataset ----------------------
-from PIL import Image
-import torchvision.transforms as T
-import torch
-
-import torch
-import torch.nn as nn
-import torchaudio
-import torchaudio.transforms as TAudio
-import torchvision.transforms as T
-from torch.utils import data
-from PIL import Image
-import json
-import random
-
-import os
-import json
-import torch
-import random
-import traceback
-import threading
-import torchaudio
-import torch.nn as nn
-from torch.utils import data
-from PIL import Image
-from torchvision import transforms as T
-import torchaudio.transforms as TAudio
-
-
-import matplotlib.pyplot as plt
 
 def plot_training_curves(train_losses, val_losses, train_accs, val_accs, save_path):
+    import matplotlib.pyplot as plt
+
     epochs = range(1, len(train_losses) + 1)
 
     plt.figure(figsize=(12, 5))
@@ -171,94 +154,88 @@ class MultimodalDataset(data.Dataset):
         return text
 
     def __getitem__(self, idx):
-        try:
-            sample = self.samples[idx]
-            print(f"[DEBUG] Loading sample {idx}")
+        return load_sample(self._load_sample, idx, len(self.samples), self.skip_error)
 
-            # === 文本处理 ===
-            with open(sample['text_json_path'], 'r', encoding='utf-8') as f:
-                text_segments = json.load(f)
-            full_text = " ".join([seg['text'] for seg in text_segments])
+    def _load_sample(self, idx):
+        sample = self.samples[idx]
+        print(f"[DEBUG] Loading sample {idx}")
 
-            if self.augment:
-                full_text = self._augment_text(full_text)
+        # === 文本处理 ===
+        with open(sample['text_json_path'], 'r', encoding='utf-8') as f:
+            text_segments = json.load(f)
+        full_text = " ".join([seg['text'] for seg in text_segments])
 
-            enc = self.tokenizer(
-                full_text,
-                padding='max_length',
-                truncation=True,
-                max_length=self.max_text_len,
-                return_tensors='pt'
-            )
-            input_ids = enc['input_ids'].squeeze(0)
-            attn_mask = enc['attention_mask'].squeeze(0)
+        if self.augment:
+            full_text = self._augment_text(full_text)
 
-            # === 音频处理 ===
-            waveform, sr = torchaudio.load(sample['audio_path'])
-            waveform = waveform.cpu().detach().clone().contiguous()
+        enc = self.tokenizer(
+            full_text,
+            padding='max_length',
+            truncation=True,
+            max_length=self.max_text_len,
+            return_tensors='pt'
+        )
+        input_ids = enc['input_ids'].squeeze(0)
+        attn_mask = enc['attention_mask'].squeeze(0)
 
-            if sr != self.sample_rate:
-                resampler = torchaudio.transforms.Resample(sr, self.sample_rate)
-                waveform = resampler(waveform)
+        # === 音频处理 ===
+        waveform, sr = torchaudio.load(sample['audio_path'])
+        waveform = waveform.cpu().detach().clone().contiguous()
 
-            c, l = waveform.shape
-            if c < self.target_audio_channels:
-                padding = torch.zeros(self.target_audio_channels - c, l, dtype=waveform.dtype)
-                waveform = torch.cat([waveform, padding], dim=0)
-            elif c > self.target_audio_channels:
-                waveform = waveform[:self.target_audio_channels]
+        if sr != self.sample_rate:
+            resampler = torchaudio.transforms.Resample(sr, self.sample_rate)
+            waveform = resampler(waveform)
 
-            mel = self.melspec(waveform)  # [C, F, T]
-            mel = mel.mean(dim=0, keepdim=True)  # [1, F, T]
+        c, l = waveform.shape
+        if c < self.target_audio_channels:
+            padding = torch.zeros(self.target_audio_channels - c, l, dtype=waveform.dtype)
+            waveform = torch.cat([waveform, padding], dim=0)
+        elif c > self.target_audio_channels:
+            waveform = waveform[:self.target_audio_channels]
 
-            if self.audio_augment:
-                mel = self.audio_augment(mel)
+        mel = self.melspec(waveform)  # [C, F, T]
+        mel = mel.mean(dim=0, keepdim=True)  # [1, F, T]
 
-            _, n_mels, t_len = mel.shape
-            if t_len > self.max_audio_len:
-                mel = mel[:, :, :self.max_audio_len]
-            elif t_len < self.max_audio_len:
-                pad_len = self.max_audio_len - t_len
-                pad_tensor = torch.zeros((1, n_mels, pad_len), dtype=mel.dtype)
-                mel = torch.cat([mel, pad_tensor], dim=2)
+        if self.audio_augment:
+            mel = self.audio_augment(mel)
 
-            # === 视频处理 ===
-            frame_paths = sample.get('frame_images', [])
-            if len(frame_paths) > self.max_video_len:
-                frame_paths = frame_paths[:self.max_video_len]
+        _, n_mels, t_len = mel.shape
+        if t_len > self.max_audio_len:
+            mel = mel[:, :, :self.max_audio_len]
+        elif t_len < self.max_audio_len:
+            pad_len = self.max_audio_len - t_len
+            pad_tensor = torch.zeros((1, n_mels, pad_len), dtype=mel.dtype)
+            mel = torch.cat([mel, pad_tensor], dim=2)
 
-            frames = []
-            for p in frame_paths:
-                img = self._load_image_with_timeout(p)
-                if img is not None:
-                    frames.append(self.video_transform(img))
+        # === 视频处理 ===
+        frame_paths = sample.get('frame_images', [])
+        if len(frame_paths) > self.max_video_len:
+            frame_paths = frame_paths[:self.max_video_len]
 
-            if len(frames) < self.max_video_len:
-                if frames:
-                    pad_frame = torch.zeros_like(frames[0])
-                else:
-                    pad_frame = torch.zeros(3, 224, 224)
-                frames.extend([pad_frame] * (self.max_video_len - len(frames)))
+        frames = []
+        for p in frame_paths:
+            img = self._load_image_with_timeout(p)
+            if img is not None:
+                frames.append(self.video_transform(img))
 
-            video_tensor = torch.stack(frames)  # (T, C, H, W)
-            label = torch.tensor(sample['label'], dtype=torch.long)
-
-            return (
-                    video_tensor,
-                    mel,
-                    input_ids,
-                    attn_mask,
-                    label
-                )
-
-
-        except Exception as e:
-            traceback.print_exc()
-            print(f"[ERROR] Failed to load sample {idx}: {e}")
-            if self.skip_error:
-                return self.__getitem__((idx + 1) % len(self.samples))  # 尝试加载下一个样本
+        if len(frames) < self.max_video_len:
+            if frames:
+                pad_frame = torch.zeros_like(frames[0])
             else:
-                raise e
+                pad_frame = torch.zeros(3, 224, 224)
+            frames.extend([pad_frame] * (self.max_video_len - len(frames)))
+
+        video_tensor = torch.stack(frames)  # (T, C, H, W)
+        label = torch.tensor(sample['label'], dtype=torch.long)
+
+        return (
+                video_tensor,
+                mel,
+                input_ids,
+                attn_mask,
+                label
+            )
+
 
 # ---------------------- Models ----------------------
 class VideoTransformer(nn.Module):
@@ -508,12 +485,14 @@ def main(config, trial=None):
     tokenizer = BertTokenizer.from_pretrained(config['bert_model'])
 
     # 构建数据集，训练集开启数据增强
-    train_dataset = MultimodalDataset(train_samples, tokenizer, device, augment=True)
-    val_dataset = MultimodalDataset(val_samples, tokenizer, device, augment=False)
+    frames = config.get('max_video_len', 16)
+    train_dataset = MultimodalDataset(train_samples, tokenizer, device, max_video_len=frames, augment=True)
+    val_dataset = MultimodalDataset(val_samples, tokenizer, device, max_video_len=frames, augment=False)
 
     # 构建数据加载器
-    train_loader = data.DataLoader(train_dataset, batch_size=config['batch_size'], shuffle=True, num_workers=4)
-    val_loader = data.DataLoader(val_dataset, batch_size=config['batch_size'], shuffle=False, num_workers=4)
+    loader_options = dict(batch_size=config['batch_size'], num_workers=config.get('num_workers', 4))
+    train_loader = data.DataLoader(train_dataset, shuffle=True, **loader_options)
+    val_loader = data.DataLoader(val_dataset, shuffle=False, **loader_options)
 
     video_model = VideoTransformer(feature_dim=config['fusion_dim']).to(device)
     audio_model = AudioModel(embed_dim=config['fusion_dim']).to(device)
@@ -528,8 +507,10 @@ def main(config, trial=None):
     tb_writer = None
     wandb_run = None
     if config.get('use_tensorboard', False):
+        from torch.utils.tensorboard import SummaryWriter
         tb_writer = SummaryWriter(log_dir=config['tensorboard_logdir'])
     if config.get('use_wandb', False):
+        import wandb
         wandb.init(project=config['wandb_project'], config=config)
         wandb_run = wandb.run
 
@@ -576,15 +557,19 @@ def main(config, trial=None):
     return best_val_acc
 
 
-def objective(trial):
+def objective(trial, args=None):
+    if args is None:
+        args = parse_options([])
     config = {
         'seed': 42,
-        'device': 'cuda' if torch.cuda.is_available() else 'cpu',
-        'data_list_path': 'samples.json',  #Address change, need make one#
+        'device': resolve_device(args.device, torch),
+        'data_list_path': args.data_list_path,
+        'num_workers': args.num_workers,
+        'max_video_len': args.max_video_len,
         'bert_model': 'bert-base-uncased',
-        'batch_size': trial.suggest_categorical('batch_size', [16, 32]),
+        'batch_size': trial.suggest_categorical('batch_size', batch_sizes(args)),
         'lr': trial.suggest_loguniform('lr', 1e-5, 1e-3),
-        'epochs': 20,
+        'epochs': args.epochs,
         'fusion_dim': trial.suggest_categorical('fusion_dim', [128, 256]),
         'num_classes': 2,
         'use_tensorboard': False,
@@ -601,7 +586,7 @@ def objective(trial):
 if __name__ == "__main__":
     # Optuna
     study = optuna.create_study(direction='maximize')
-    study.optimize(objective, n_trials=20)
+    study.optimize(lambda trial: objective(trial, options), n_trials=options.trials)
 
     print("Best trial:")
     trial = study.best_trial
